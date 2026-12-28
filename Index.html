@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#f4f6f5; --card:#fff; --text:#17211d; --soft:#5a6963; --line:#d9e0dd; --main:#0b6b4f; --on:#fff; --danger:#a8321f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#101614; --card:#19211e; --text:#e8efec; --soft:#9dada6; --line:#2d3833; --main:#5fd0a8; --on:#08251b; --danger:#ff9c8a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:26px; margin:0 0 4px; }
+  h2 { font-size:18px; margin:0 0 12px; }
+  p { margin:0 0 12px; }
+  .soft { color:var(--soft); font-size:14px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-top:16px; }
+  label.row { display:flex; align-items:center; gap:12px; min-height:44px; }
+  input[type=checkbox] { width:22px; height:22px; accent-color:var(--main); flex:none; }
+  input[type=number], textarea { width:100%; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; }
+  textarea { min-height:88px; resize:vertical; }
+  .field { display:block; margin-top:14px; }
+  .field span { display:block; margin-bottom:4px; }
+  button { font:inherit; font-weight:600; min-height:48px; width:100%; border-radius:10px; border:1px solid var(--main); background:var(--main); color:var(--on); cursor:pointer; margin-top:16px; }
+  button:disabled { opacity:.5; cursor:default; }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline:3px solid var(--main); outline-offset:2px; }
+  .sender { border-top:1px solid var(--line); padding:6px 0; }
+  .sender .who { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .sender small { display:block; color:var(--soft); overflow-wrap:anywhere; }
+  .count { font-variant-numeric:tabular-nums; color:var(--soft); }
+  #status { margin-top:16px; min-height:24px; }
+  #status.error { color:var(--danger); }
+  summary { cursor:pointer; min-height:44px; display:flex; align-items:center; font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Gmail Cleaner</h1>
+  <p class="soft">Find the junk, untick what you want to keep, then move the rest to Trash.</p>
+
+  <section>
+    <h2>What to look for</h2>
+    <div id="groups"></div>
+    <label class="field"><span>Only mail older than (days)</span>
+      <input id="days" type="number" min="0" inputmode="numeric"></label>
+    <details>
+      <summary>Always keep</summary>
+      <label class="field"><span>Senders or domains, one per line</span>
+        <textarea id="senders" placeholder="boss@company.com&#10;mybank.com"></textarea></label>
+      <label class="field"><span>Words in the subject, one per line</span>
+        <textarea id="words"></textarea></label>
+      <p class="soft">Also kept: starred mail. Outside Spam: mail Gmail marks important, mail you labelled, and conversations you replied to.</p>
+    </details>
+    <label class="row"><input id="auto" type="checkbox"> <span>Clean automatically every day, without asking</span></label>
+    <button id="save" type="button">Save settings</button>
+    <button id="scan" type="button">Find junk</button>
+  </section>
+
+  <div id="status" role="status" aria-live="polite"></div>
+
+  <section id="results" hidden>
+    <h2 id="total"></h2>
+    <p class="soft">Ticked senders go to Trash. Unticking one also adds it to your keep list when you clean.</p>
+    <div id="list"></div>
+    <button id="clean" type="button">Move to Trash</button>
+  </section>
+</main>
+
+<script>
+  const SCAN_LIMIT = 1000; // conversations checked per group in one go
+  const BATCH = 50;
+  const $ = function (id) { return document.getElementById(id); };
+  let found = []; // { sender, group, subject, ids, box }
+
+  function call(name) {
+    const args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      const run = google.script.run.withSuccessHandler(resolve).withFailureHandler(reject);
+      run[name].apply(run, args);
+    });
+  }
+  function say(text, isError) {
+    $('status').textContent = text;
+    $('status').className = isError ? 'error' : '';
+  }
+  function busy(on) {
+    ['save', 'scan', 'clean'].forEach(function (id) { $(id).disabled = on; });
+  }
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function lines(id) { return $(id).value.split('\n'); }
+  function readForm() {
+    return {
+      groups: Array.from(document.querySelectorAll('#groups input:checked')).map(function (b) { return b.value; }),
+      olderThanDays: $('days').value === '' ? 7 : $('days').value,
+      keepSenders: lines('senders'),
+      keepWords: lines('words'),
+      autoClean: $('auto').checked
+    };
+  }
+  function fillForm(s) {
+    document.querySelectorAll('#groups input').forEach(function (b) { b.checked = s.groups.indexOf(b.value) !== -1; });
+    $('days').value = s.olderThanDays;
+    $('senders').value = s.keepSenders.join('\n');
+    $('words').value = s.keepWords.join('\n');
+    $('auto').checked = s.autoClean;
+  }
+  async function task(work) {
+    busy(true);
+    try { await work(); }
+    catch (e) { say('Something went wrong: ' + (e && e.message || e), true); }
+    busy(false);
+    updateTotal();
+  }
+  function updateTotal() {
+    const n = found.reduce(function (sum, f) { return sum + (f.box.checked ? f.ids.length : 0); }, 0);
+    $('total').textContent = n + ' conversation' + (n === 1 ? '' : 's') + ' selected';
+    $('clean').disabled = n === 0;
+  }
+
+  async function scan() {
+    $('results').hidden = true;
+    found = [];
+    $('list').textContent = '';
+    const settings = await call('saveSettings', readForm());
+    fillForm(settings);
+    if (!settings.groups.length) { say('Pick at least one kind of mail to look for.', true); return; }
+
+    const bySender = new Map();
+    let checked = 0, kept = 0, more = false;
+    for (const group of settings.groups) {
+      let offset = 0, done = false;
+      while (!done && offset < SCAN_LIMIT) {
+        say('Looking through ' + group + '… ' + checked + ' checked');
+        const page = await call('scanBatch', group, offset);
+        page.items.forEach(function (item) {
+          const key = group + ' ' + item.sender;
+          if (!bySender.has(key)) bySender.set(key, { sender: item.sender, group: group, subject: item.subject, ids: [] });
+          bySender.get(key).ids.push(item.id);
+        });
+        checked += page.nextOffset - offset;
+        kept += page.kept;
+        offset = page.nextOffset;
+        done = page.done;
+      }
+      if (!done) more = true;
+    }
+
+    const rows = Array.from(bySender.values()).sort(function (a, b) { return b.ids.length - a.ids.length; });
+    rows.forEach(function (f) {
+      const row = el('label', 'row sender');
+      f.box = el('input');
+      f.box.type = 'checkbox';
+      f.box.checked = true;
+      f.box.addEventListener('change', updateTotal);
+      const who = el('span', 'who', f.sender);
+      who.appendChild(el('small', '', f.group + ' · ' + f.subject));
+      row.append(f.box, who, el('span', 'count', String(f.ids.length)));
+      $('list').appendChild(row);
+    });
+    found = rows;
+    $('results').hidden = rows.length === 0;
+    say((rows.length ? 'Done. ' : 'No junk found. ') + kept + ' kept as important.' +
+      (more ? ' There is more to check: clean these, then search again.' : ''));
+  }
+
+  async function clean() {
+    const chosen = found.filter(function (f) { return f.box.checked; });
+    const spared = found.filter(function (f) { return !f.box.checked; }).map(function (f) { return f.sender; });
+    if (spared.length) {
+      const form = readForm();
+      form.keepSenders = form.keepSenders.concat(spared);
+      fillForm(await call('saveSettings', form));
+    }
+    const byGroup = {};
+    chosen.forEach(function (f) { byGroup[f.group] = (byGroup[f.group] || []).concat(f.ids); });
+    let moved = 0;
+    for (const group of Object.keys(byGroup)) {
+      for (let i = 0; i < byGroup[group].length; i += BATCH) {
+        moved += (await call('trashBatch', group, byGroup[group].slice(i, i + BATCH))).trashed;
+        say('Moving to Trash… ' + moved + ' moved');
+      }
+    }
+    found = [];
+    $('results').hidden = true;
+    say('Done. ' + moved + ' conversations moved to Trash. You can restore them from there for about 30 days.');
+  }
+
+  $('save').addEventListener('click', function () {
+    task(async function () { fillForm(await call('saveSettings', readForm())); say('Settings saved.'); });
+  });
+  $('scan').addEventListener('click', function () { task(scan); });
+  $('clean').addEventListener('click', function () { task(clean); });
+
+  task(async function () {
+    say('Loading…');
+    const state = await call('getState');
+    state.groups.forEach(function (g) {
+      const row = el('label', 'row');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.value = g.id;
+      row.append(box, el('span', '', g.label));
+      $('groups').appendChild(row);
+    });
+    fillForm(state.settings);
+    say('');
+  });
+</script>
+</body>
+</html>
