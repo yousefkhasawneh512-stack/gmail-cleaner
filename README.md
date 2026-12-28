@@ -24,6 +24,8 @@ Outside the Spam folder, it also keeps:
 - Conversations you have replied to
 - Subjects with words such as invoice, bank, password, booking or appointment (you can edit the list)
 
+**YouTube:** replies, live streams, premieres and new uploads count as junk. Membership notices, playlists and other rare messages are kept. Likes on your comments are kept too, but when there are more than three, only the latest one stays.
+
 No filter is perfect. Look through the list before you clean.
 
 ## Set it up

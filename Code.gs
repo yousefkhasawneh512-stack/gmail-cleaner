@@ -6,6 +6,7 @@
 
 const BATCH_SIZE = 50;
 const AUTO_LIMIT_PER_GROUP = 300;
+const YOUTUBE_LIKES_LIMIT = 3;
 
 const GROUPS = {
   spam: { label: 'Spam', query: 'in:spam' },
@@ -123,6 +124,34 @@ function wordMatches_(subject, word) {
   return new RegExp('(^|[^a-z0-9])' + escaped).test(text);
 }
 
+/** Sorts YouTube mail into 'like', 'noise' or 'keep'. Anything unusual is kept. */
+function youTubeKind_(subject) {
+  const s = subject.toLowerCase();
+  if (/^new reply\b|replied to|started a premiere|premieres? (now|soon)|is live\b|live now|just uploaded|uploaded:/.test(s)) return 'noise';
+  if (/\b(loves?|loved|likes?|liked|hearted)\b.*\byour comments?\s*[.!]*$/.test(s)) return 'like';
+  return 'keep';
+}
+
+function isYouTube_(messages) {
+  return messages.some(function (m) {
+    return senderMatches_(address_(m.getFrom()), 'youtube.com');
+  });
+}
+
+let likesToKeep_ = null;
+
+/** Keeps a few comment likes. If there are more, keeps only the latest one. */
+function isLikeToKeep_(thread) {
+  if (!likesToKeep_) {
+    const likes = GmailApp.search('from:youtube.com subject:comment', 0, 100)
+      .filter(function (t) { return youTubeKind_(t.getFirstMessageSubject() || '') === 'like'; })
+      .sort(function (a, b) { return b.getLastMessageDate() - a.getLastMessageDate(); });
+    likesToKeep_ = (likes.length > YOUTUBE_LIKES_LIMIT ? likes.slice(0, 1) : likes)
+      .map(function (t) { return t.getId(); });
+  }
+  return likesToKeep_.indexOf(thread.getId()) !== -1;
+}
+
 /** The safety check. Every conversation passes through it before being moved. */
 function isProtected_(thread, messages, groupId, settings, myAddresses) {
   if (thread.hasStarredMessages()) return true;
@@ -138,11 +167,15 @@ function isProtected_(thread, messages, groupId, settings, myAddresses) {
 
   if (thread.isImportant()) return true;
   if (senders.some(function (a) { return myAddresses.indexOf(a) !== -1; })) return true;
-  if (messages.some(function (m) {
+  if (thread.getLabels().length > 0) return true;
+  if (isYouTube_(messages)) {
+    const kind = youTubeKind_(messages[0].getSubject() || '');
+    return kind === 'keep' || (kind === 'like' && isLikeToKeep_(thread));
+  }
+  return messages.some(function (m) {
     const subject = m.getSubject() || '';
     return settings.keepWords.some(function (w) { return wordMatches_(subject, w); });
-  })) return true;
-  return thread.getLabels().length > 0;
+  });
 }
 
 function myAddresses_() {
